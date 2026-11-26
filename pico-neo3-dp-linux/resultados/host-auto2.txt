@@ -1,0 +1,14 @@
+● pico-edid-override@hidraw6.service - PICO Neo 3 Link: EDID non-desktop mientras el visor esta conectado (hidraw6)
+     Loaded: loaded (/etc/systemd/system/pico-edid-override@.service; static)
+    Drop-In: /usr/lib/systemd/system/service.d
+             └─10-timeout-abort.conf
+     Active: active (exited) since Thu 2026-11-26 20:58:34 CET; 5s ago
+ Invocation: 15f91b7a15c24e9a909b1c0a5ed37ac5
+    Process: 38186 ExecStart=/usr/bin/python3 /usr/local/bin/pico_edid.py override --edid /etc/pico-dp/pico-hmd.edid --wait 300 (code=exited, status=0/SUCCESS)
+   Main PID: 38186 (code=exited, status=0/SUCCESS)
+   Mem peak: 9.6M
+        CPU: 84ms
+
+nov 26 20:58:34 amdbc250 systemd[1]: Starting pico-edid-override@hidraw6.service - PICO Neo 3 Link: EDID non-desktop mientras el visor esta conectado (hidraw6)...
+== /sys/class/drm/card1-DP-1/edid (0 bytes)
+   no es un EDID valido

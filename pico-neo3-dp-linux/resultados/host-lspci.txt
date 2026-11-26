@@ -1,0 +1,4 @@
+01:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Cyan Skillfish [BC-250] [1002:13fe]
+	Subsystem: Advanced Micro Devices, Inc. [AMD] Device [1022:0000]
+	Kernel driver in use: amdgpu
+	Kernel modules: amdgpu

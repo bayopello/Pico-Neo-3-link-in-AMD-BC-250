@@ -1,0 +1,17 @@
+# /etc/systemd/system/pico-edid-override@.service   (OPCIONAL: install.sh --edid)
+# Instanciado por 71-pico-neo3-dp-edid.rules como pico-edid-override@hidrawN.service.
+# Requiere: /etc/pico-dp/pico-hmd.edid (pico_edid.py extract + make-hmd) y kernel SIN lockdown
+# (con Secure Boot activo debugfs rechaza edid_override; ver README).
+
+[Unit]
+Description=PICO Neo 3 Link: EDID non-desktop mientras el visor esta conectado (%i)
+BindsTo=dev-%i.device
+After=dev-%i.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# El enlace DP del visor puede tardar >20 s tras enumerar el USB: esperar hasta 5 min.
+TimeoutStartSec=330
+ExecStart=/usr/bin/python3 /usr/local/bin/pico_edid.py override --edid /etc/pico-dp/pico-hmd.edid --wait 300
+ExecStop=/usr/bin/python3 /usr/local/bin/pico_edid.py override --reset
