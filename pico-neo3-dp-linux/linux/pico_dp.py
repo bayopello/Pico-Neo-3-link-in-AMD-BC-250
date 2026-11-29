@@ -8,9 +8,12 @@ Habla con el visor por /dev/hidrawN usando SOLO la biblioteca estandar de Python
 
 Subcomandos
   list       interfaces HID de PICO (VID 2d40) + resumen del report descriptor
-  handshake  envia la peticion de frecuencia DP (igual que PICO Link.exe), escucha,
-             confirma estado / tracking / enlace DP y CIERRA el hidraw
-  monitor    decodifica en vivo pose del HMD, mandos y estado
+  handshake  peticion de frecuencia DP + sincronizacion del chaperone + "request sensor"
+             (lo que hacen PICO Link.exe y driver_pico.dll), verifica poses y enlace DP
+             y CIERRA el hidraw
+  monitor    decodifica en vivo pose del HMD, mandos y estado (--start: arranca el stream)
+  chaperone  reune el limite Guardian (73 puntos en paquetes de 7) y lo guarda en JSON
+  vibrate    vibracion de un mando (experimental)
   dump       guarda los informes crudos con marca de tiempo (para seguir el RE)
   send       envia un informe arbitrario (experimentacion)
   replay     reenvia informes OUT extraidos de una captura (out_reports.json)
@@ -21,9 +24,13 @@ detalles y direcciones en PROTOCOL.md):
   HID 2d40:0016, informes de 64 bytes.
   PC -> HMD:  [0xAA] + 63 bytes
       64 64 72 72 RR    frecuencia DP, RR = 0x48 (72 Hz) | 0x5A (90 Hz)   (PICO Link.exe)
-      00 00 / 00 01     pedir / confirmar datos del chaperone             (driver_pico.dll)
-  HMD -> PC:  [report id] + P[0..62];  tipo = P[1] >> 5
-      0 pose HMD | 1 mando izq. | 2 mando der. | 3 estado + offsets IPD | 4 chaperone
+      00 00             pedir el chaperone                                (driver_pico.dll)
+      00 01             "request sensor": chaperone completo, empieza a mandar poses
+      01 .. f32 f32 f32 vibracion: duracion s, frecuencia (<=1), amplitud, mano
+  HMD -> PC:  [0xAA] + P[0..62];  tipo = P[1] >> 5
+      0 pose HMD | 1 mando izq. | 2 mando der. | 3 estado + 12 floats | 4 chaperone
+  Verificado en Bazzite/BC-250: sin "request sensor" el visor solo repite el chaperone
+  (11 paquetes en bucle, ~200 Hz) y un ESTADO por segundo; nunca manda poses.
 """
 
 import argparse
@@ -46,7 +53,10 @@ TYPE_NAMES = {0: "HMD", 1: "MANDO_I", 2: "MANDO_D", 3: "ESTADO", 4: "CHAPERONE"}
 IPD_STEPS = ("0.058", "0.063", "0.069")  # metros: las 3 posiciones fisicas del Neo 3
 
 # Codigos de salida de 'handshake'
-EXIT_OK, EXIT_NODEV, EXIT_IOERR, EXIT_NODATA, EXIT_NODP = 0, 1, 2, 10, 11
+EXIT_OK, EXIT_NODEV, EXIT_IOERR, EXIT_NODATA, EXIT_NODP, EXIT_NOPOSE = 0, 1, 2, 10, 11, 12
+# Codigos de ESTADO (tipo 3, P[1] & 0x1f) observados en Bazzite; significado por confirmar
+STATUS_HINTS = {1: "USB listo, enlace DP aun no", 2: "DP listo, esperando 'request sensor'"}
+CHAP_POINTS_PER_PACKET = 7
 
 
 # --------------------------------------------------------------------------- utilidades
@@ -216,7 +226,25 @@ def rate_request(hz, framing="id"):
 
 
 def chaperone_request(ack=False, framing="id"):
+    """aa 00 00 = pedir chaperone;  aa 00 01 = 'request sensor' (ver sensor_request)."""
     return build_report(bytes([0x00, 0x01 if ack else 0x00]), framing)
+
+
+def sensor_request(framing="id"):
+    """aa 00 01: lo que driver_pico.dll envia al completar el chaperone
+    ("get chaperone data end request sensor"); a partir de ahi el visor manda poses."""
+    return chaperone_request(True, framing)
+
+
+def vibrate_request(hand, amplitude, seconds, frequency=1.0, framing="id"):
+    """Vibracion (driver_pico.dll 0x18003ddd2): P[0]=1, f32 duracion, f32 frecuencia
+    (el driver la limita a 1.0), f32 amplitud (0..1), P[16]=mano (0 izq., 1 der.)."""
+    body = bytearray(20)
+    body[0] = 0x01
+    struct.pack_into("<3f", body, 4, max(0.1, seconds), min(1.0, max(0.0, frequency)),
+                     min(1.0, max(0.0, amplitude)))
+    body[16] = 0 if hand == "left" else 1
+    return build_report(bytes(body), framing)
 
 
 def hid_write(fd, report):
@@ -269,8 +297,11 @@ def decode(report):
         offs = struct.unpack_from("<12f", p, 4)
         d["ipd_offsets"] = {IPD_STEPS[k]: offs[4 * k:4 * k + 4] for k in range(3)}
         d["raw"] = hexs(p)
-    elif t == 4 and len(p) >= 4:
-        d["count"] = (p[2] << 8) | p[3]
+    elif t == 4 and len(p) >= 6:
+        d["count"] = total = (p[2] << 8) | p[3]
+        d["start"] = start = (p[4] << 8) | p[5]
+        n = max(0, min(CHAP_POINTS_PER_PACKET, total - start))
+        d["points"] = [struct.unpack_from("<2f", p, 6 + 8 * k) for k in range(n)]
         d["raw"] = hexs(p)
     else:
         d["raw"] = hexs(p)
@@ -291,10 +322,13 @@ def format_msg(d):
         return s + " ts=%d" % d["ts"]
     if d.get("type") == 3:
         o = d["ipd_offsets"]
-        return "%-9s codigo=%d hdr=[%s] ipd58=%s ipd63=%s ipd69=%s" % (
-            n, d["status"], d["hdr"], _v(o["0.058"]), _v(o["0.063"]), _v(o["0.069"]))
+        hint = STATUS_HINTS.get(d["status"])
+        return "%-9s codigo=%d%s hdr=[%s] ipd58=%s ipd63=%s ipd69=%s" % (
+            n, d["status"], " (%s?)" % hint if hint else "", d["hdr"], _v(o["0.058"]), _v(o["0.063"]), _v(o["0.069"]))
     if d.get("type") == 4:
-        return "%-9s sub=0x%02x count=%d raw=%s..." % (n, d["sub"], d["count"], d["raw"][:47])
+        pts = d.get("points") or []
+        return "%-9s puntos %d..%d de %d  primero=%s" % (
+            n, d["start"], d["start"] + len(pts) - 1, d["count"], _v(pts[0], "%+.3f") if pts else "-")
     return "%-9s sub=0x%02x raw=%s" % (n, d.get("sub", 0), d.get("raw", "")[:95])
 
 
@@ -334,7 +368,101 @@ class Stats:
         return out
 
 
+class Chaperone:
+    """Reune el limite Guardian que el visor repite en bucle (como CheckGetAllData)."""
+
+    def __init__(self):
+        self.total = None
+        self.points = {}
+
+    def feed(self, d):
+        if d.get("type") != 4 or "points" not in d:
+            return False
+        if self.total != d["count"]:
+            self.total, self.points = d["count"], {}
+        for k, pt in enumerate(d["points"]):
+            self.points[d["start"] + k] = pt
+        return self.complete()
+
+    def complete(self):
+        return self.total is not None and self.total > 0 and all(i in self.points for i in range(self.total))
+
+    def polygon(self):
+        return [self.points[i] for i in range(self.total or 0) if i in self.points]
+
+    def summary(self):
+        poly = self.polygon()
+        if len(poly) < 3:
+            return "chaperone incompleto (%d/%s)" % (len(self.points), self.total)
+        area = 0.5 * abs(sum(x1 * z2 - x2 * z1 for (x1, z1), (x2, z2) in zip(poly, poly[1:] + poly[:1])))
+        cx = sum(p[0] for p in poly) / len(poly)
+        cz = sum(p[1] for p in poly) / len(poly)
+        r = [math.hypot(x - cx, z - cz) for x, z in poly]
+        return "chaperone %d puntos, area %.2f m2, radio %.2f..%.2f m" % (len(poly), area, min(r), max(r))
+
+
+def start_stream(fd, log, stats, timeout, framing="id", request=True, show=1):
+    """Secuencia de driver_pico.dll: [aa 00 00] -> reunir chaperone -> aa 00 01.
+
+    Devuelve (chaperone, motivo). Si ya llegan poses (otro proceso arranco el stream),
+    no hace nada. Si el chaperone no aparece en 'timeout' s (DP aun sin enlace = ESTADO 1),
+    envia igualmente 'request sensor' al final.
+    """
+    chap = Chaperone()
+    if request:
+        hid_write(fd, chaperone_request(False, framing))
+        log("-> peticion chaperone: aa 00 00 ...")
+    deadline = time.monotonic() + max(0.0, timeout)
+    shown, last_status = 0, None
+    while time.monotonic() < deadline:
+        rep = hid_read(fd, 0.1)
+        if not rep:
+            continue
+        d = decode(rep)
+        stats.add(d, time.monotonic())
+        t = d.get("type")
+        if t in (0, 1, 2):
+            log("ya llegan poses (%s): el stream estaba arrancado" % d["name"])
+            return chap, "ya activo"
+        if t == 3 and d["status"] != last_status:
+            last_status = d["status"]
+            log("<- " + format_msg(d))
+        if t == 4:
+            if shown < show:
+                shown += 1
+                log("<- " + format_msg(d))
+            if chap.feed(d):
+                log("<- " + chap.summary())
+                hid_write(fd, sensor_request(framing))
+                log("-> request sensor: aa 00 01 ...  (chaperone completo)")
+                return chap, "chaperone completo"
+    hid_write(fd, sensor_request(framing))
+    log("-> request sensor: aa 00 01 ...  (sin chaperone completo tras %.0f s: %d/%s puntos)" % (
+        timeout, len(chap.points), chap.total))
+    return chap, "timeout"
+
+
+def save_chaperone(chap, path, log):
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"total": chap.total, "points_xz_m": chap.polygon()}, f, indent=1)
+        log("chaperone guardado en %s" % path)
+    except OSError as e:
+        log("no se pudo guardar el chaperone: %s" % e)
+
+
 # --------------------------------------------------------------------------- DRM / EDID
+MIN_HSYNC_DCN201 = 8  # optc201_validate_timing(): BC-250 (DCN 2.0.1) rechaza hsync < 8 px
+
+
+def _fmt_mode(ha, va, clk_hz, hb, vb, hso, hsw, src):
+    hz = clk_hz / float((ha + hb) * (va + vb)) if (ha + hb) and (va + vb) else 0.0
+    warn = "  <-- hsync %d < %d: la BC-250 (DCN 2.0.1) lo rechaza; usa make-hmd/fix-timing" % (
+        hsw, MIN_HSYNC_DCN201) if hsw < MIN_HSYNC_DCN201 else ""
+    return "%dx%d@%.2fHz (%.2f MHz, hsync +%d/%d, %s)%s" % (ha, va, hz, clk_hz / 1e6, hso, hsw, src, warn)
+
+
 def _dtd(b):
     clk = (b[0] | (b[1] << 8)) * 10_000
     if not clk:
@@ -343,8 +471,29 @@ def _dtd(b):
     hb = b[3] | ((b[4] & 0x0F) << 8)
     va = b[5] | ((b[7] & 0xF0) << 4)
     vb = b[6] | ((b[7] & 0x0F) << 8)
-    hz = clk / float((ha + hb) * (va + vb)) if (ha + hb) and (va + vb) else 0.0
-    return "%dx%d@%.2fHz (%.1f MHz)" % (ha, va, hz, clk / 1e6)
+    hso = b[8] | (((b[11] >> 6) & 3) << 8)
+    hsw = b[9] | (((b[11] >> 4) & 3) << 8)
+    return _fmt_mode(ha, va, clk, hb, vb, hso, hsw, "DTD")
+
+
+def _did_type1(t):
+    """DisplayID 1.x Type I detailed timing (20 bytes, valores almacenados -1)."""
+    v = lambda lo, hi, mask=0xFF: (t[lo] | ((t[hi] & mask) << 8)) + 1
+    clk = ((t[0] | (t[1] << 8) | (t[2] << 16)) + 1) * 10_000
+    return _fmt_mode(v(4, 5), v(12, 13), clk, v(6, 7), v(14, 15), v(8, 9, 0x7F), v(10, 11), "DisplayID")
+
+
+def displayid_type1_offsets(ext):
+    """Offsets (dentro del bloque de extension 0x70) de cada descriptor Type I."""
+    out, seclen, i = [], ext[2], 5
+    while i + 3 <= min(5 + seclen, 126):
+        tag, ln = ext[i], ext[i + 2]
+        if tag == 0 and ln == 0:
+            break
+        if tag == 0x03:
+            out += list(range(i + 3, i + 3 + ln - 19, 20))
+        i += 3 + ln
+    return out
 
 
 def _cta_blocks(ext):
@@ -392,6 +541,9 @@ def edid_summary(e):
             ver, use = ext[1], ext[3]
             s["hmd"].append("DisplayID v%d.%d primary_use=%d%s" % (
                 ver >> 4, ver & 0xF, use, " -> non-desktop" if ver >= 0x20 and use in (7, 8) else ""))
+            if ver < 0x20:
+                for j in displayid_type1_offsets(ext):
+                    s["modes"].append(_did_type1(ext[j:j + 20]))
     return s
 
 
@@ -412,8 +564,9 @@ def describe_connector(c):
     lines = ["%s: %s%s" % (c["name"], c["status"], " (enabled=%s)" % c["enabled"] if c["enabled"] else "")]
     s = edid_summary(c["edid"]) if c["edid"] else None
     if s:
-        lines.append("  EDID %s %s '%s', %d ext.; DTD: %s" % (s["pnp"], s["product"], s["name"] or "?", s["ext"],
-                                                             "; ".join(s["modes"][:4]) or "-"))
+        lines.append("  EDID %s %s '%s', %d ext." % (s["pnp"], s["product"], s["name"] or "?", s["ext"]))
+        for m in s["modes"][:4] or ["(sin timings detallados)"]:
+            lines.append("    timing: " + m)
         lines.append("  marcas HMD: %s" % ("; ".join(s["hmd"]) if s["hmd"] else
                                            "ninguna -> el kernel lo tratara como monitor normal "
                                            "(salvo quirk); ver pico_edid.py make-hmd"))
@@ -525,10 +678,18 @@ def cmd_handshake(a):
                 log("(si el descriptor no tiene Output ID 0xAA, prueba --framing zero)")
                 return EXIT_IOERR
             log("-> peticion frecuencia DP %d Hz: %s" % (rate, hexs(req[:8]) + " 00..."))
-        if a.chaperone:
-            hid_write(fd, chaperone_request(False, a.framing))
-            log("-> peticion chaperone: aa 00 00 00...")
+        chap = None
+        if a.sensor:
+            try:
+                chap, why = start_stream(fd, log, stats, a.wait_chaperone, a.framing, request=a.chaperone)
+            except OSError as e:
+                log("fallo al escribir chaperone/sensor: %s" % e)
+                return EXIT_IOERR
+            if chap and chap.complete() and a.save_chaperone:
+                save_chaperone(chap, a.save_chaperone, log)
+        before_listen = dict(stats.count)
         listen(fd, a.listen, log, stats, show=a.show, resend=req, resend_every=a.resend)
+        poses_after = sum(stats.count.get(t, 0) - before_listen.get(t, 0) for t in (0, 1, 2))
     finally:
         os.close(fd)  # clave: no retener el hidraw; el driver de SteamVR/Monado lo abrira despues
     log("hidraw cerrado. Resumen de %.1f s de escucha:" % a.listen)
@@ -537,7 +698,14 @@ def cmd_handshake(a):
 
     tracking = stats.rate(0) > 20 and stats.qnorm_bad == 0
     if stats.count:
-        log("HID: %s" % ("tracking del HMD fluyendo" if tracking else "hay datos pero no pose HMD estable"))
+        if tracking:
+            log("HID: tracking del HMD fluyendo (~%.0f Hz)" % stats.rate(0))
+        elif poses_after:
+            log("HID: llegan poses (%d) pero el HMD no a ritmo estable" % poses_after)
+        elif a.sensor:
+            log("HID: 'request sensor' enviado pero sin poses. ¿Visor puesto (sensor de proximidad)?")
+        else:
+            log("HID: hay datos pero no poses (usa --sensor, por defecto activado)")
     else:
         log("HID: abierto pero mudo. ¿Modo DP activado en la app PICO Link DEL VISOR?")
 
@@ -556,11 +724,15 @@ def cmd_handshake(a):
     if a.json:
         print(json.dumps({"device": dev, "rate": rate, "counts": {str(k): v for k, v in stats.count.items()},
                           "hmd_hz": round(stats.rate(0), 1), "status_codes": stats.status_codes,
-                          "dp_connected": dp_ok}, ensure_ascii=False))
+                          "poses_after_sensor": poses_after, "dp_connected": dp_ok}, ensure_ascii=False))
     if not stats.count:
         return EXIT_NODATA
     if dp_ok is False:
         return EXIT_NODP
+    if a.sensor and not poses_after:
+        log("PARCIAL: el visor responde por HID%s, pero no manda poses (codigo de salida 12)." % (
+            " y hay enlace DP" if dp_ok else ""))
+        return EXIT_NOPOSE
     log("OK: visor en modo DP (HID activo%s%s)." % (" + tracking" if tracking else "",
                                                     " + enlace DP" if dp_ok else ""))
     return EXIT_OK
@@ -581,6 +753,8 @@ def cmd_monitor(a):
     try:
         if a.rate:
             hid_write(fd, rate_request(a.rate, a.framing))
+        if a.start:
+            start_stream(fd, Log(), stats, a.wait_chaperone, a.framing)
         while end is None or time.monotonic() < end:
             rep = hid_read(fd, 0.2)
             now = time.monotonic()
@@ -667,6 +841,45 @@ def cmd_replay(a):
     return EXIT_OK
 
 
+def cmd_chaperone(a):
+    dev, fd = _open(a)
+    log, stats = Log(), Stats()
+    chap = Chaperone()
+    try:
+        if a.request:
+            hid_write(fd, chaperone_request(False, a.framing))
+        end = time.monotonic() + a.wait
+        while time.monotonic() < end and not chap.complete():
+            rep = hid_read(fd, 0.1)
+            if rep:
+                d = decode(rep)
+                stats.add(d, time.monotonic())
+                chap.feed(d)
+        if chap.complete() and a.sensor:
+            hid_write(fd, sensor_request(a.framing))
+            log("-> request sensor: aa 00 01 ...")
+    finally:
+        os.close(fd)
+    log(chap.summary())
+    if chap.complete():
+        save_chaperone(chap, a.out, log)
+        return EXIT_OK
+    for line in stats.lines():
+        log(line)
+    return EXIT_NODATA
+
+
+def cmd_vibrate(a):
+    dev, fd = _open(a)
+    try:
+        rep = vibrate_request(a.hand, a.amp, a.seconds, a.freq, a.framing)
+        hid_write(fd, rep)
+        print("-> %s" % hexs(rep[:24]) + " ...")
+    finally:
+        os.close(fd)
+    return EXIT_OK
+
+
 def cmd_drm(a):
     conns = drm_connectors()
     if not conns:
@@ -697,7 +910,13 @@ def main(argv=None):
     p.add_argument("--listen", type=float, default=3.0, help="segundos escuchando informes")
     p.add_argument("--resend", type=float, default=0.0, help="reenviar la peticion cada N s (0 = no)")
     p.add_argument("--wait-dp", type=float, default=10.0, help="segundos esperando enlace DP (-1 = no mirar)")
-    p.add_argument("--chaperone", action="store_true", help="pedir tambien el chaperone (aa 00 00)")
+    p.add_argument("--no-sensor", dest="sensor", action="store_false",
+                   help="NO reunir chaperone ni enviar 'request sensor' (defecto: si; o $PICO_DP_SENSOR=0)")
+    p.add_argument("--wait-chaperone", type=float, default=45.0,
+                   help="s esperando el chaperone (llega cuando el enlace DP esta arriba)")
+    p.add_argument("--chaperone", action="store_true", help="pedirlo antes con aa 00 00 (como el driver)")
+    p.add_argument("--save-chaperone", default=os.path.expanduser("~/.local/state/pico-dp/chaperone.json"),
+                   help="JSON con el poligono (vacio = no guardar)")
     p.add_argument("--show", type=int, default=2, help="mensajes decodificados a mostrar por tipo")
     p.add_argument("--log", help="fichero de log adicional")
     p.add_argument("--json", action="store_true", help="resumen JSON al final")
@@ -709,6 +928,8 @@ def main(argv=None):
     p.add_argument("--interval", type=float, default=0.25, help="s entre lineas por tipo")
     p.add_argument("--seconds", type=float, default=0.0, help="0 = hasta Ctrl+C")
     p.add_argument("--raw", action="store_true", help="hex de todos los informes")
+    p.add_argument("--start", action="store_true", help="antes: chaperone + 'request sensor' (arranca las poses)")
+    p.add_argument("--wait-chaperone", type=float, default=45.0)
     p.set_defaults(fn=cmd_monitor)
 
     p = sub.add_parser("dump", help="volcado crudo a fichero")
@@ -731,13 +952,30 @@ def main(argv=None):
     p.add_argument("--show", type=int, default=3)
     p.set_defaults(fn=cmd_replay)
 
+    p = sub.add_parser("chaperone", help="reunir el limite Guardian y guardarlo en JSON")
+    p.add_argument("--out", default="chaperone.json")
+    p.add_argument("--wait", type=float, default=10.0)
+    p.add_argument("--request", action="store_true", help="enviar antes aa 00 00")
+    p.add_argument("--sensor", action="store_true", help="al completarlo, enviar 'request sensor'")
+    p.set_defaults(fn=cmd_chaperone)
+
+    p = sub.add_parser("vibrate", help="vibracion de un mando (experimental)")
+    p.add_argument("--hand", choices=("left", "right"), default="right")
+    p.add_argument("--amp", type=float, default=0.6)
+    p.add_argument("--seconds", type=float, default=0.3)
+    p.add_argument("--freq", type=float, default=1.0)
+    p.set_defaults(fn=cmd_vibrate)
+
     p = sub.add_parser("drm", help="conectores DRM y EDID")
     p.add_argument("--all", action="store_true", help="incluir desconectados")
     p.set_defaults(fn=cmd_drm)
 
     a = ap.parse_args(argv)
-    if a.cmd == "handshake" and a.wait_dp < 0:
-        a.wait_dp = None
+    if a.cmd == "handshake":
+        if a.wait_dp < 0:
+            a.wait_dp = None
+        if os.environ.get("PICO_DP_SENSOR", "1") == "0":
+            a.sensor = False
     return a.fn(a)
 
 

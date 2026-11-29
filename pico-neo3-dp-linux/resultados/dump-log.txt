@@ -1,4 +1,0 @@
-$ python3 linux/pico_dp.py dump sesion.tsv --seconds 10
-1000 informes
-1989 informes guardados en resultados/sesion.tsv
-EXIT=0

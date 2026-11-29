@@ -12,7 +12,8 @@ modificado SOLO mientras el visor esta conectado (la BC-250 tiene un unico DP).
 
   info      <edid.bin | /sys/class/drm/cardX-DP-Y/edid ...>   resumen
   extract   --connector card1-DP-1 salida.bin                 copia el EDID actual
-  make-hmd  entrada.bin salida.bin                            anade Microsoft HMD VSDB
+  make-hmd  entrada.bin salida.bin [--min-hsync 8]           hsync>=8 (BC-250) + Microsoft HMD VSDB
+  fix-timing entrada.bin salida.bin [--min-hsync 8]          solo el arreglo de hsync
   override  (root) --edid hmd.bin [--connector card1-DP-1] [--wait 20]  |  --reset
             sin --connector elige el DP cuyo EDID real tiene el mismo fabricante/producto
 """
@@ -25,7 +26,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from pico_dp import edid_summary, drm_connectors, hexs  # noqa: E402
+from pico_dp import edid_summary, drm_connectors, hexs, displayid_type1_offsets, MIN_HSYNC_DCN201  # noqa: E402
 
 MS_OUI = b"\x5c\x12\xca"            # 0xCA125C en little-endian, como lo compara el kernel
 STATE = "/run/pico-dp/edid-override"  # recuerda que conector se toco, para --reset
@@ -40,6 +41,66 @@ def ms_vsdb(seed, version=3):
     container_id = hashlib.sha1(seed).digest()[:16]
     flags = 0x00  # bit6 desktop_usage = 0  -> non-desktop (version 3)
     return bytes([0x75]) + MS_OUI + bytes([version, flags]) + container_id
+
+
+def fix_timing(edid, min_hsw=MIN_HSYNC_DCN201):
+    """Ensancha el hsync hasta min_hsw comiendo del front porch: total, back porch, reloj y
+    frecuencia quedan identicos. Lo exige DCN 2.0.1 (BC-250): el Pico trae hsync 4 en su
+    unico timing (DisplayID Type I 1920x3664@72) y amdgpu lo poda -> solo 640x480."""
+    e = bytearray(edid)
+    changes = []
+    for x in range(1, min(e[126], len(e) // 128 - 1) + 1):
+        b0 = 128 * x
+        ext = e[b0:b0 + 128]
+        if ext[0] == 0x70 and ext[1] < 0x20:
+            for n, j in enumerate(displayid_type1_offsets(ext)):
+                # El Pico no marca su unico timing como preferido (options bit 7) y el bloque
+                # base no trae DTD: sin modo preferido, SteamVR (vrcompositor, RandR) no usa la salida.
+                if n == 0 and not ext[j + 3] & 0x80:
+                    ext[j + 3] |= 0x80
+                    changes.append("DisplayID ext %d: timing 1 marcado como preferido" % x)
+                hso =(ext[j + 8] | ((ext[j + 9] & 0x7F) << 8)) + 1
+                hsw = (ext[j + 10] | (ext[j + 11] << 8)) + 1
+                if hsw >= min_hsw or hso - (min_hsw - hsw) < 1:
+                    continue
+                nso, nsw = hso - (min_hsw - hsw), min_hsw
+                ext[j + 8] = (nso - 1) & 0xFF
+                ext[j + 9] = (ext[j + 9] & 0x80) | (((nso - 1) >> 8) & 0x7F)
+                ext[j + 10] = (nsw - 1) & 0xFF
+                ext[j + 11] = ((nsw - 1) >> 8) & 0xFF
+                changes.append("DisplayID ext %d: hsync +%d/%d -> +%d/%d" % (x, hso, hsw, nso, nsw))
+            end = 5 + ext[2]
+            if end < 127:  # checksum de la seccion DisplayID (version..checksum suma 0)
+                ext[end] = (-sum(ext[1:end])) & 0xFF
+        dtd_ranges = []
+        if ext[0] == 0x02 and ext[2] >= 4:
+            dtd_ranges = range(ext[2], 127 - 17, 18)
+        for j in dtd_ranges:
+            if not (ext[j] or ext[j + 1]):
+                break
+            hso = ext[j + 8] | (((ext[j + 11] >> 6) & 3) << 8)
+            hsw = ext[j + 9] | (((ext[j + 11] >> 4) & 3) << 8)
+            if hsw < min_hsw and hso - (min_hsw - hsw) >= 0:
+                nso = hso - (min_hsw - hsw)
+                ext[j + 8], ext[j + 9] = nso & 0xFF, min_hsw & 0xFF
+                ext[j + 11] = (ext[j + 11] & 0x0F) | ((nso >> 8) & 3) << 6 | ((min_hsw >> 8) & 3) << 4
+                changes.append("DTD ext %d: hsync +%d/%d -> +%d/%d" % (x, hso, hsw, nso, min_hsw))
+        checksum(ext)
+        e[b0:b0 + 128] = ext
+    base = e[:128]
+    for j in range(54, 126 - 17, 18):
+        if not (base[j] or base[j + 1]):
+            continue
+        hso = base[j + 8] | (((base[j + 11] >> 6) & 3) << 8)
+        hsw = base[j + 9] | (((base[j + 11] >> 4) & 3) << 8)
+        if hsw < min_hsw and hso - (min_hsw - hsw) >= 0:
+            nso = hso - (min_hsw - hsw)
+            base[j + 8], base[j + 9] = nso & 0xFF, min_hsw & 0xFF
+            base[j + 11] = (base[j + 11] & 0x0F) | ((nso >> 8) & 3) << 6 | ((min_hsw >> 8) & 3) << 4
+            changes.append("DTD base: hsync +%d/%d -> +%d/%d" % (hso, hsw, nso, min_hsw))
+    checksum(base)
+    e[:128] = base
+    return bytes(e), changes
 
 
 def make_hmd(edid):
@@ -104,7 +165,7 @@ def print_info(label, data):
         return
     print("   fabricante %s  producto %s  nombre '%s'  extensiones %d" % (s["pnp"], s["product"], s["name"], s["ext"]))
     for m in s["modes"]:
-        print("   DTD %s" % m)
+        print("   timing %s" % m)
     print("   marcas HMD: %s" % ("; ".join(s["hmd"]) or "NINGUNA -> monitor de escritorio para el kernel"))
     print("   hex: %s" % hexs(data[:32]) + " ...")
 
@@ -130,6 +191,7 @@ def lockdown():
 def reprobe(conn_sysname):
     # amdgpu: 'detect' en status NO relee el EDID (reutiliza el sink de la ultima deteccion);
     # su debugfs trigger_hotplug fuerza dc_link_detect y aplica edid_override.
+    # (arreglo encontrado en la sesion de Bazzite/BC-250)
     p = debugfs_override_path(conn_sysname)
     if p:
         hp = os.path.join(os.path.dirname(p), "trigger_hotplug")
@@ -144,6 +206,66 @@ def reprobe(conn_sysname):
             f.write("detect")
     except OSError:
         pass
+
+
+def read_link(conn_sysname):
+    """debugfs link_settings -> {'Current': (lanes, rate), 'Verified': ..., 'Reported': ..., 'Preferred': ...}"""
+    p = debugfs_override_path(conn_sysname)
+    if not p:
+        return None
+    try:
+        tok = open(os.path.join(os.path.dirname(p), "link_settings")).read().split()
+    except OSError:
+        return None
+    out = {}
+    for i, t in enumerate(tok):
+        if t.endswith(":") and i + 2 < len(tok):
+            try:
+                out[t[:-1]] = (int(tok[i + 1]), int(tok[i + 2], 16))
+            except ValueError:
+                pass
+    return out
+
+
+def write_link(conn_sysname, value):
+    p = debugfs_override_path(conn_sysname)
+    if p:
+        try:
+            with open(os.path.join(os.path.dirname(p), "link_settings"), "w") as f:
+                f.write(value)
+        except OSError as e:
+            print("link_settings: %s" % e)
+
+
+def fix_link(conn_sysname, wait):
+    # Si al enchufar el visor la GPU entrena el enlace DP antes de que el visor este listo, amdgpu
+    # se queda con el minimo (Verified 1 lane x 1.62 Gbps), poda 1920x3664 por "No DP link bandwidth"
+    # y deja solo 640x480. Como el EDID no cambia, no vuelve a verificar. Arreglo: fijar como
+    # preferido el enlace que anuncia el visor (Reported) y releer los modos.
+    deadline = time.monotonic() + wait
+    forced = False
+    while True:
+        try:
+            modes = open("/sys/class/drm/%s/modes" % conn_sysname).read().split()
+        except OSError:
+            modes = []
+        if any(m != "640x480" for m in modes):
+            print("modos en %s: %s%s" % (conn_sysname, " ".join(sorted(set(modes))),
+                                         " (enlace fijado a mano)" if forced else ""))
+            return True
+        ln = read_link(conn_sysname) or {}
+        ver, rep, pref = ln.get("Verified"), ln.get("Reported"), ln.get("Preferred")
+        if rep and rep[0] > 0 and ver != rep and pref != rep:
+            print("enlace DP degradado (verificado %s, el visor anuncia %s): fijando %d 0x%x"
+                  % (ver, rep, rep[0], rep[1]))
+            write_link(conn_sysname, "%d 0x%x" % rep)
+            forced = True
+            time.sleep(1)
+        if time.monotonic() >= deadline:
+            print("AVISO: %s sigue solo con %s; enlace %s" % (conn_sysname, " ".join(modes) or "-", ln))
+            return False
+        reprobe(conn_sysname)
+        time.sleep(3)
 
 
 def cmd_override(a):
@@ -163,6 +285,7 @@ def cmd_override(a):
             if p:
                 with open(p, "w") as f:
                     f.write("reset")
+                write_link(n, "0 0")  # valor no valido = amdgpu borra el enlace preferido
                 reprobe(n)
                 print("override quitado en %s" % n)
         if os.path.exists(STATE):
@@ -181,7 +304,7 @@ def cmd_override(a):
             s = edid_summary(c["edid"]) or {}
             if c["edid"] == data:
                 print("%s ya tiene el EDID HMD" % c["name"])
-                return 0
+                return 0 if fix_link(c["name"], 30) else 1
             # --auto: solo el conector cuyo EDID real coincide en fabricante/producto con el del visor
             if a.connector or (s.get("pnp"), s.get("product")) == (want.get("pnp"), want.get("product")):
                 target = c["name"]
@@ -199,8 +322,8 @@ def cmd_override(a):
     with open(STATE, "a") as f:
         f.write(target + "\n")
     reprobe(target)
-    print("EDID HMD cargado en %s (%s). Comprueba: pico_dp.py drm" % (target, p))
-    return 0
+    print("EDID HMD cargado en %s (%s)" % (target, p))
+    return 0 if fix_link(target, 30) else 1
 
 
 def main():
@@ -214,6 +337,12 @@ def main():
     p = sub.add_parser("make-hmd")
     p.add_argument("inp")
     p.add_argument("out")
+    p.add_argument("--min-hsync", type=int, default=MIN_HSYNC_DCN201,
+                   help="hsync minimo en px (8 = BC-250/DCN 2.0.1; 0 = no tocar timings)")
+    p = sub.add_parser("fix-timing")
+    p.add_argument("inp")
+    p.add_argument("out")
+    p.add_argument("--min-hsync", type=int, default=MIN_HSYNC_DCN201)
     p = sub.add_parser("override")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--edid", help="EDID modificado (de make-hmd)")
@@ -238,11 +367,16 @@ def main():
         open(a.out, "wb").write(data)
         print_info(a.out, data)
         return 0
-    if a.cmd == "make-hmd":
-        out, how = make_hmd(open(a.inp, "rb").read())
-        open(a.out, "wb").write(out)
-        print(how)
-        print_info(a.out, out)
+    if a.cmd in ("make-hmd", "fix-timing"):
+        data = open(a.inp, "rb").read()
+        if a.min_hsync > 0:
+            data, changes = fix_timing(data, a.min_hsync)
+            print("\n".join(changes) or "timings: nada que corregir (hsync >= %d)" % a.min_hsync)
+        if a.cmd == "make-hmd":
+            data, how = make_hmd(data)
+            print(how)
+        open(a.out, "wb").write(data)
+        print_info(a.out, data)
         return 0
     return cmd_override(a)
 

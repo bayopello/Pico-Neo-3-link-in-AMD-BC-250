@@ -1,0 +1,13 @@
+[Unit]
+Description=PICO DP: monitor virtual 1920x1080 en card1-DP-2 (la unica salida DP fisica la usa el visor)
+After=systemd-modules-load.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/bin/pico_vmon.py on --wait 30
+ExecStop=/usr/bin/python3 /usr/local/bin/pico_vmon.py off
+
+[Install]
+WantedBy=graphical.target

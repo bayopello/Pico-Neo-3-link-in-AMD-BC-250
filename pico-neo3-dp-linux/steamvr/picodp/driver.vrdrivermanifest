@@ -1,0 +1,7 @@
+{
+  "alwaysActivate": false,
+  "name": "picodp",
+  "directory": "",
+  "resourceOnly": false,
+  "hmd_presence": ["11584.22"]
+}
