@@ -80,8 +80,8 @@ systemctl reboot
 ## 2. Instalación
 
 ```bash
-git clone https://github.com/<tu-usuario>/pico-neo3-vr-linux.git
-cd pico-neo3-vr-linux
+git clone https://github.com/bayopello/Pico-Neo-3-link-in-AMD-BC-250.git
+cd Pico-Neo-3-link-in-AMD-BC-250
 ./install.sh --comprobar      # 1) comprueba dependencias; todo debe salir OK o !!
 ./install.sh                  # 2) instala (te pedirá la contraseña de sudo)
 ```
@@ -252,6 +252,7 @@ Detalles en [`docs/PROTOCOL.md`](docs/PROTOCOL.md). El driver no usa ningún fic
 El protocolo se ha documentado analizando el comportamiento del visor para hacerlo compatible con Linux.
 
 ---
+> *Documentación, scripts y configuraciones generados con la asistencia de **Claude Code Opus 5.5**.*
 
 ## Licencia y créditos
 
