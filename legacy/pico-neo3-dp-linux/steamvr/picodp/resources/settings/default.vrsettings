@@ -1,0 +1,37 @@
+{
+  "driver_picodp": {
+    "enable": true,
+    "refresh_rate": 72,
+
+    "panel_width": 1920,
+    "panel_height": 3664,
+    "pico_distortion": true,
+    "rotation": 90,
+    "left_eye_on_top": false,
+    "mirror": false,
+
+    "tan_outer": 1.07,
+    "tan_inner": 1.07,
+    "tan_up": 1.07,
+    "tan_down": 1.07,
+    "render_scale": 1.0,
+
+    "k1": 0.22,
+    "k2": 0.10,
+    "distortion_scale": 1.0,
+    "chroma_red": -0.006,
+    "chroma_blue": 0.014,
+    "lens_center_x": 0.5,
+    "lens_center_y": 0.5,
+
+    "ipd": 0.063,
+    "vsync_to_photons": 0.011,
+    "edid_vendor_id": 12865,
+    "edid_product_id": 8,
+    "use_velocity": true,
+
+    "controller_pitch_deg": 0.0,
+    "controller_offset_y": 0.0,
+    "controller_offset_z": 0.0
+  }
+}

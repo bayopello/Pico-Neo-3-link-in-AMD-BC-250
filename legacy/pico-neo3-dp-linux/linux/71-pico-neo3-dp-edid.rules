@@ -1,0 +1,6 @@
+# /etc/udev/rules.d/71-pico-neo3-dp-edid.rules   (OPCIONAL, lo instala: install.sh --edid)
+# Mientras exista el HID 2d40:0016, carga como root el EDID "HMD" (non-desktop) en el
+# conector DP del visor; al desconectarlo, el servicio se para (BindsTo) y lo quita,
+# para que un monitor en el mismo DP de la BC-250 vuelva a funcionar normal.
+
+ACTION!="remove", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2d40", ATTRS{idProduct}=="0016", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pico-edid-override@%k.service"

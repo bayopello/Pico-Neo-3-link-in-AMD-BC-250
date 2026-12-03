@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+steamvr/picodp/bin/linux64/*.so
+*.pcap
+*.pcapng
+*.tsv
+*.log

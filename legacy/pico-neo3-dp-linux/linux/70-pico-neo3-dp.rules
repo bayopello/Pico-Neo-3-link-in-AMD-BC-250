@@ -1,0 +1,13 @@
+# /etc/udev/rules.d/70-pico-neo3-dp.rules
+# PICO Neo 3 Link - interfaz HID del modo DisplayPort (VID 2d40, PID 0016)
+#
+# - TAG+="uaccess": el usuario de la sesion abre /dev/hidrawN sin root (lo necesitaran
+#   tambien el driver de SteamVR/Monado). Tiene que ir antes de 73-seat-late.rules.
+# - SYSTEMD_USER_WANTS: arranca pico-dp-handshake@hidrawN.service en tu systemd --user.
+#   El servicio envia la peticion DP, verifica y CIERRA el dispositivo.
+# Una regla por linea (sin continuaciones) a proposito.
+
+ACTION!="remove", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2d40", ATTRS{idProduct}=="0016", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="pico-dp-handshake@%k.service"
+
+# Nodo USB del visor: acceso de usuario por si hace falta libusb/pyusb (descriptores, pruebas)
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2d40", TAG+="uaccess"

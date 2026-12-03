@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/picovr-auto.service   (lo instala instalar-pico-vr.sh)
+# "Enchufar y jugar": arranca SteamVR al conectar el Pico por DP y lo cierra al desconectarlo.
+[Unit]
+Description=Pico Neo 3 VR: enchufar y jugar (SteamVR automatico por DP)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/pico-dp/app/picovr_auto.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

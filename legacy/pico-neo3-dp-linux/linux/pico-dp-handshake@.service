@@ -1,0 +1,19 @@
+# ~/.config/systemd/user/pico-dp-handshake@.service
+# Lo instancia udev (70-pico-neo3-dp.rules) como pico-dp-handshake@hidrawN.service
+# Manual:   systemctl --user start pico-dp-handshake@hidraw6.service
+# Logs:     journalctl --user -u 'pico-dp-handshake@*' -e    o   ~/.local/state/pico-dp/handshake.log
+
+[Unit]
+Description=PICO Neo 3 Link: handshake del modo DP por hidraw (/dev/%i)
+
+[Service]
+Type=oneshot
+# PICO_DP_RATE=72|90|0 (0 = no pedir frecuencia)   PICO_DP_SENSOR=1|0 (0 = no arrancar las poses)
+EnvironmentFile=-%h/.config/pico-dp/pico-dp.conf
+# Secuencia: frecuencia DP -> esperar el chaperone (llega cuando el enlace DP esta arriba,
+# en tu BC-250 ~10-20 s tras enumerar el USB) -> 'request sensor' -> comprobar poses -> cerrar.
+ExecStart=/usr/bin/python3 %h/.local/bin/pico_dp.py --device /dev/%i --wait-hid 5 handshake --wait-chaperone 60 --listen 3 --wait-dp 15 --log %h/.local/state/pico-dp/handshake.log
+# El script cierra /dev/%i al acabar: SteamVR/Monado pueden abrirlo despues sin conflicto.
+TimeoutStartSec=120
+# 10 = HID mudo, 11 = sin enlace DP, 12 = sin poses tras 'request sensor': avisos, no fallos
+SuccessExitStatus=10 11 12

@@ -1,0 +1,9 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "picodp_hmd",
+  "device_class": "TrackedDeviceClass_HMD",
+  "input_bindingui_mode": "hmd",
+  "input_source": {
+    "/user/head/proximity": { "type": "proximity", "binding_image_point": [0, 0] }
+  }
+}
